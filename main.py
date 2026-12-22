@@ -223,10 +223,12 @@ class KompasConverterWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("КОМПАС-3D — Генератор 3D-детали по чертежу (2D → 3D)")
         base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-        icon_path = os.path.join(base_dir, "icon.ico")
-        if os.path.exists(icon_path):
-            from PySide6.QtGui import QIcon
-            self.setWindowIcon(QIcon(icon_path))
+        for ico_name in ("app_icon.ico", "icon.ico"):
+            icon_path = os.path.join(base_dir, ico_name)
+            if os.path.exists(icon_path):
+                from PySide6.QtGui import QIcon
+                self.setWindowIcon(QIcon(icon_path))
+                break
 
         self.resize(1120, 680)
         self.setStyleSheet(KOMPAS_QSS)
