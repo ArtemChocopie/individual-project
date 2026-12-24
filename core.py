@@ -7,14 +7,18 @@ from win32com.client import Dispatch, gencache, CastTo
 from shapely.geometry import LineString, Polygon
 from shapely.ops import polygonize, unary_union, snap
 
+
 def get_line_style(obj):
     return getattr(obj, "Style", getattr(obj, "LineStyle", 1))
+
 
 def is_main_line(obj):
     return get_line_style(obj) in (0, 1)
 
+
 def is_dashed_line(obj):
     return get_line_style(obj) == 4
+
 
 def init_kompas():
     kompas_api5 = gencache.EnsureModule("{0422828C-F174-495E-AC5D-D31014DBBE87}", 0, 1, 0)
@@ -50,7 +54,8 @@ def init_kompas():
     application.Visible = True
     return kompas_api5, kompas_api7, kompas6_constants, kompas6_constants_3d, kompas_object, application
 
-def build_rect_contour(x, y, w, h, a, corners, arc_steps=16):
+
+def build_rect_contour(x, y, w, h, a, corners, arc_steps=24):
     sx = 1.0 if w >= 0 else -1.0
     sy = 1.0 if h >= 0 else -1.0
     aw, ah = abs(w), abs(h)
@@ -119,6 +124,8 @@ def build_rect_contour(x, y, w, h, a, corners, arc_steps=16):
         poly_pts = [(x + (px - x) * ca - (py - y) * sa, y + (px - x) * sa + (py - y) * ca) for px, py in poly_pts]
 
     return [(*poly_pts[j], *poly_pts[(j + 1) % len(poly_pts)]) for j in range(len(poly_pts))]
+
+
 def get_rect_lines(container, k5, d5, const):
     main_lines, dashed_lines = [], []
     try:
@@ -156,25 +163,28 @@ def get_rect_lines(container, k5, d5, const):
         pass
     return main_lines, dashed_lines
 
-def get_arc_lines(container, steps=24):
-    main_lines, dashed_lines = [], []
+
+def get_arc_lines(container, steps=96):
+    main_lines, dashed_lines, main_arcs = [], [], []
     try:
         arcs = container.Arcs
         if arcs is None or arcs.Count == 0:
-            return main_lines, dashed_lines
+            return main_lines, dashed_lines, main_arcs
         for i in range(arcs.Count):
             try:
                 arc = CastTo(arcs.Arc(i), "IArc")
                 if not (is_main_line(arc) or is_dashed_line(arc)):
                     continue
                 xc, yc, r = float(arc.Xc), float(arc.Yc), float(arc.Radius)
-                a1, a2 = math.radians(float(arc.Angle1)), math.radians(float(arc.Angle2))
-                if bool(arc.Direction):
-                    while a2 <= a1 + 1e-9:
-                        a2 += 2 * math.pi
-                else:
+                a1_deg, a2_deg = float(arc.Angle1), float(arc.Angle2)
+                a1, a2 = math.radians(a1_deg), math.radians(a2_deg)
+                is_cw = bool(arc.Direction)
+                if is_cw:
                     while a2 >= a1 - 1e-9:
                         a2 -= 2 * math.pi
+                else:
+                    while a2 <= a1 + 1e-9:
+                        a2 += 2 * math.pi
                 pts = [(xc + r * math.cos(a1 + (a2 - a1) * k / steps),
                         yc + r * math.sin(a1 + (a2 - a1) * k / steps)) for k in range(steps + 1)]
                 segs = [(*pts[k], *pts[k + 1]) for k in range(steps)]
@@ -182,13 +192,22 @@ def get_arc_lines(container, steps=24):
                     dashed_lines.extend(segs)
                 else:
                     main_lines.extend(segs)
+                    # Сохраняем параметры настоящей дуги: центр, радиус, углы, направление API5 (-1=CW, 1=CCW), концы
+                    main_arcs.append({
+                        'xc': xc, 'yc': yc, 'r': r,
+                        'a1': a1_deg, 'a2': a2_deg,
+                        'dir': -1 if is_cw else 1,
+                        'p1': (round(pts[0][0], 4), round(pts[0][1], 4)),
+                        'p2': (round(pts[-1][0], 4), round(pts[-1][1], 4)),
+                    })
             except Exception:
                 pass
     except Exception:
         pass
-    return main_lines, dashed_lines
+    return main_lines, dashed_lines, main_arcs
 
-def classify_circle(coords, tol=0.03, min_points=20):
+
+def classify_circle(coords, tol=0.002, min_points=20):
     pts = coords[:-1] if len(coords) >= 2 and coords[0] == coords[-1] else coords
     if len(pts) < min_points:
         return None
@@ -199,22 +218,82 @@ def classify_circle(coords, tol=0.03, min_points=20):
     if r_avg < 1e-6:
         return None
     if max(abs(r - r_avg) for r in radii) / r_avg < tol:
-        return (round(cx, 4), round(cy, 4), round(r_avg, 4))
+        return (round(cx, 5), round(cy, 5), round(r_avg, 5))
     return None
 
-def poly_to_segments_or_circle(poly):
+
+def _fit_circle_3pts(p1, p2, p3):
+    x1, y1 = p1
+    x2, y2 = p2
+    x3, y3 = p3
+    d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+    if abs(d) < 1e-7:
+        return None
+    ux = ((x1 * x1 + y1 * y1) * (y2 - y3) + (x2 * x2 + y2 * y2) * (y3 - y1) + (x3 * x3 + y3 * y3) * (y1 - y2)) / d
+    uy = ((x1 * x1 + y1 * y1) * (x3 - x2) + (x2 * x2 + y2 * y2) * (x1 - x3) + (x3 * x3 + y3 * y3) * (x2 - x1)) / d
+    r = math.hypot(x1 - ux, y1 - uy)
+    return (ux, uy, r)
+
+
+def poly_to_segments_or_circle(poly, source_arcs=None):
     coords = list(poly.exterior.coords)
     c = classify_circle(coords)
     if c is not None:
-        return [], [c]
-    segs = []
+        return [], [c], []
+
     pts = coords[:-1] if len(coords) >= 2 and coords[0] == coords[-1] else coords
-    for i in range(len(pts)):
-        p1 = (round(pts[i][0], 3), round(pts[i][1], 3))
-        p2 = (round(pts[(i + 1) % len(pts)][0], 3), round(pts[(i + 1) % len(pts)][1], 3))
+    n = len(pts)
+    if n < 3:
+        return [], [], []
+
+    # Сначала собираем список отрезков контура
+    raw_segs = []
+    for i in range(n):
+        p1 = (round(pts[i][0], 5), round(pts[i][1], 5))
+        p2 = (round(pts[(i + 1) % n][0], 5), round(pts[(i + 1) % n][1], 5))
         if p1 != p2:
-            segs.append((p1, p2))
-    return segs, []
+            raw_segs.append((p1, p2))
+
+    if not source_arcs:
+        return raw_segs, [], []
+
+    # Заменяем цепочки отрезков, которые лежат на реальной дуге чертежа, самой дугой
+    used_seg = [False] * len(raw_segs)
+    matched_arcs = []
+
+    for arc in source_arcs:
+        xc, yc, r = arc['xc'], arc['yc'], arc['r']
+        ax1, ay1 = arc['p1']
+        ax2, ay2 = arc['p2']
+        # Находим все отрезки контура, обе вершины которых лежат на окружности этой дуги
+        on_arc = []
+        for idx, (sp1, sp2) in enumerate(raw_segs):
+            if used_seg[idx]:
+                continue
+            d1 = abs(math.hypot(sp1[0] - xc, sp1[1] - yc) - r)
+            d2 = abs(math.hypot(sp2[0] - xc, sp2[1] - yc) - r)
+            if d1 < 0.02 and d2 < 0.02:
+                # Проверяем, что отрезок находится в пределах габаритов дуги
+                mx, my = (sp1[0] + sp2[0]) * 0.5, (sp1[1] + sp2[1]) * 0.5
+                ang_m = math.radians(math.degrees(math.atan2(my - yc, mx - xc)))
+                # Сравниваем направление от начала к концу дуги
+                on_arc.append(idx)
+
+        # Проверяем, что концы дуги (p1, p2) присутствуют среди вершин этих отрезков
+        if len(on_arc) >= 4:
+            verts = [raw_segs[idx][0] for idx in on_arc] + [raw_segs[idx][1] for idx in on_arc]
+            has_p1 = any(math.hypot(vx - ax1, vy - ay1) < 0.05 for vx, vy in verts)
+            has_p2 = any(math.hypot(vx - ax2, vy - ay2) < 0.05 for vx, vy in verts)
+            if has_p1 and has_p2:
+                for idx in on_arc:
+                    used_seg[idx] = True
+                matched_arcs.append(arc)
+
+    final_segs = [s for idx, s in enumerate(raw_segs) if not used_seg[idx]]
+    return final_segs, [], matched_arcs
+
+
+
 
 def find_blind_depth(view_key, hole_bounds, views_data, tol=0.8):
     h_minx, h_miny, h_maxx, h_maxy = hole_bounds
@@ -253,11 +332,13 @@ def find_blind_depth(view_key, hole_bounds, views_data, tol=0.8):
         if d_max - d_min > 0.1:
             return (d_min, d_max)
     return None
+
+
 def analyze_view_polys(lines, circles):
     shapely_lines = [LineString([(x1, y1), (x2, y2)]) for x1, y1, x2, y2 in lines if abs(x1 - x2) > 0.01 or abs(y1 - y2) > 0.01]
     for xc, yc, r in circles:
         if r > 0.01:
-            pts = [(xc + r * math.cos(2 * math.pi * i / 36), yc + r * math.sin(2 * math.pi * i / 36)) for i in range(36)]
+            pts = [(xc + r * math.cos(2 * math.pi * i / 64), yc + r * math.sin(2 * math.pi * i / 64)) for i in range(64)]
             pts.append(pts[0])
             shapely_lines.append(LineString(pts))
 
@@ -265,22 +346,22 @@ def analyze_view_polys(lines, circles):
         return {'material_polys': [], 'inner_polys': []}
 
     merged = unary_union(shapely_lines)
-    polys = list(polygonize(merged))
-    if not polys:
-        for tol in (0.05, 0.2, 1.0, 5.0):
-            polys = list(polygonize(snap(merged, merged, tol)))
-            if polys:
-                break
+    snapped = snap(merged, merged, 0.005)
+    polys = list(polygonize(unary_union(snapped)))
+
     if not polys:
         return {'material_polys': [], 'inner_polys': []}
 
     max_a = max(p.area for p in polys)
     polys = [p for p in polys if p.area > max_a * 0.005]
+    union_all = unary_union(polys)
+    total_area = union_all.area
 
     material_polys, inner_polys = [], []
     for i, p in enumerate(polys):
         is_inside = any(i != j and Polygon(q.exterior).buffer(1e-3).contains(p) for j, q in enumerate(polys))
-        if is_inside:
+        is_circ = classify_circle(list(p.exterior.coords)) is not None
+        if is_inside or (is_circ and p.area < total_area * 0.45):
             if not any(existing.equals_exact(p, tolerance=1e-2) for existing in inner_polys):
                 inner_polys.append(p)
         else:
@@ -304,6 +385,7 @@ def resolve_all_views(raw_analyzed, views_data, log_cb=print):
     for k in ("FRONT", "TOP", "LEFT"):
         other_keys = [ok for ok in ("FRONT", "TOP", "LEFT") if ok != k]
         others_have_protrusion = any(has_step[ok] for ok in other_keys)
+        src_arcs = views_data[k].get('arcs', [])
 
         mat_list = list(raw_analyzed[k]['material_polys'])
         hole_items = []
@@ -315,22 +397,23 @@ def resolve_all_views(raw_analyzed, views_data, log_cb=print):
                 continue
 
             depth_range = find_blind_depth(k, ip.bounds, views_data)
-            s, c = poly_to_segments_or_circle(ip)
-            hole_items.append({'segments': s, 'circles': c, 'depth_range': depth_range})
+            s, c, a = poly_to_segments_or_circle(ip, source_arcs=src_arcs)
+            hole_items.append({'segments': s, 'circles': c, 'arcs': a, 'depth_range': depth_range})
             if depth_range:
                 log_cb(f"  [ГЛУХОЕ ОТВЕРСТИЕ] Вид {k}: глубина {depth_range[0]:.2f} .. {depth_range[1]:.2f} мм")
 
-        outer_segs, outer_circs = [], []
+        outer_segs, outer_circs, outer_arcs = [], [], []
         if mat_list:
             u = unary_union(mat_list)
             geoms = [u] if u.geom_type == "Polygon" else (list(u.geoms) if u.geom_type == "MultiPolygon" else [])
             for g in geoms:
-                s, c = poly_to_segments_or_circle(g)
+                s, c, a = poly_to_segments_or_circle(g, source_arcs=src_arcs)
                 outer_segs.extend(s)
                 outer_circs.extend(c)
+                outer_arcs.extend(a)
 
         result[k] = {
-            'outer': {'segments': outer_segs, 'circles': outer_circs},
+            'outer': {'segments': outer_segs, 'circles': outer_circs, 'arcs': outer_arcs},
             'hole_items': hole_items,
         }
     return result
@@ -341,6 +424,7 @@ def classify_views_eskd(views_list):
     by_x = sorted(views_list, key=lambda v: v['cx'])
     left_col = sorted(by_x[:2], key=lambda v: v['cy'], reverse=True)
     return {'FRONT': left_col[0], 'TOP': left_col[1], 'LEFT': by_x[2]}
+
 
 def extract_views_from_doc(doc2d, kompas_api7, kompas_object, d5, kompas6_constants):
     doc2d_api = kompas_api7.IKompasDocument2D(doc2d)
@@ -356,41 +440,43 @@ def extract_views_from_doc(doc2d, kompas_api7, kompas_object, d5, kompas6_consta
     for i in range(views.Count):
         try:
             v = views.ViewByNumber(i)
-            container = kompas_api7.IDrawingContainer(v)
             name = str(v.Name).strip()
             all_view_names.append(name)
             if "СИСТЕМНЫЙ" in name.upper() or "SYSTEM" in name.upper():
                 continue
 
+            container = kompas_api7.IDrawingContainer(v)
             lines, circles, dashed = [], [], []
+
             try:
                 segs = container.LineSegments
                 for j in range(segs.Count):
                     seg = segs.LineSegment(j)
-                    item = (seg.X1, seg.Y1, seg.X2, seg.Y2)
+                    item = (float(seg.X1), float(seg.Y1), float(seg.X2), float(seg.Y2))
                     if is_main_line(seg):
                         lines.append(item)
                     elif is_dashed_line(seg):
                         dashed.append(item)
             except Exception:
                 pass
+
             try:
                 circs = container.Circles
                 for j in range(circs.Count):
                     c = circs.Circle(j)
                     if is_main_line(c):
-                        circles.append((c.Xc, c.Yc, c.Radius))
+                        circles.append((float(c.Xc), float(c.Yc), float(c.Radius)))
                     elif is_dashed_line(c):
-                        r = c.Radius
-                        pts = [(c.Xc + r * math.cos(2 * math.pi * k / 24),
-                                c.Yc + r * math.sin(2 * math.pi * k / 24)) for k in range(25)]
+                        r = float(c.Radius)
+                        pts = [(float(c.Xc) + r * math.cos(2 * math.pi * k / 24),
+                                float(c.Yc) + r * math.sin(2 * math.pi * k / 24)) for k in range(25)]
                         for k in range(24):
                             dashed.append((*pts[k], *pts[k + 1]))
             except Exception:
                 pass
 
             r_main, r_dash = get_rect_lines(container, kompas_object, d5, kompas6_constants)
-            a_main, a_dash = get_arc_lines(container)
+            a_main, a_dash, a_arcs = get_arc_lines(container, steps=96)
             lines.extend(r_main)
             lines.extend(a_main)
             dashed.extend(r_dash)
@@ -401,14 +487,18 @@ def extract_views_from_doc(doc2d, kompas_api7, kompas_object, d5, kompas6_consta
 
             xs = [x for l in lines for x in (l[0], l[2])] + [x for c in circles for x in (c[0] - c[2], c[0] + c[2])]
             ys = [y for l in lines for y in (l[1], l[3])] + [y for c in circles for y in (c[1] - c[2], c[1] + c[2])]
+            w, h = max(xs) - min(xs), max(ys) - min(ys)
+
             raw_views.append({
-                'lines': lines, 'circles': circles, 'dashed': dashed,
+                'lines': lines, 'circles': circles, 'dashed': dashed, 'arcs': a_arcs,
                 'cx': float(v.X), 'cy': float(v.Y),
-                'w': max(xs) - min(xs), 'h': max(ys) - min(ys), 'name': name
+                'w': w, 'h': h, 'name': name
             })
         except Exception:
             pass
+
     return raw_views, all_view_names
+
 def open_or_find_cdw(application, cdw_path=None):
     if cdw_path:
         norm_target = os.path.normcase(os.path.abspath(cdw_path))
@@ -425,6 +515,7 @@ def open_or_find_cdw(application, cdw_path=None):
             doc.Active = True
             return doc
     return None
+
 
 def inspect_cdw(cdw_path=None):
     pythoncom.CoInitialize()
@@ -478,7 +569,6 @@ def inspect_cdw(cdw_path=None):
         return {'ok': False, 'error': str(e), 'views': []}
     finally:
         pythoncom.CoUninitialize()
-
 def build_3d_from_cdw(cdw_path, output_path, log_cb=print, step_cb=None):
     pythoncom.CoInitialize()
     try:
@@ -504,6 +594,11 @@ def build_3d_from_cdw(cdw_path, output_path, log_cb=print, step_cb=None):
             data['lines'] = [(l[0] - cx, l[1] - cy, l[2] - cx, l[3] - cy) for l in data['lines']]
             data['circles'] = [(c[0] - cx, c[1] - cy, c[2]) for c in data['circles']]
             data['dashed'] = [(l[0] - cx, l[1] - cy, l[2] - cx, l[3] - cy) for l in data['dashed']]
+            for arc in data.get('arcs', []):
+                arc['xc'] -= cx
+                arc['yc'] -= cy
+                arc['p1'] = (round(arc['p1'][0] - cx, 4), round(arc['p1'][1] - cy, 4))
+                arc['p2'] = (round(arc['p2'][0] - cx, 4), round(arc['p2'][1] - cy, 4))
 
         depth = max([d['w'] for d in views_data.values()] + [d['h'] for d in views_data.values()]) * 2.0
         log_cb("Анализ контуров и поиск скрытых полостей...")
@@ -530,9 +625,6 @@ def build_3d_from_cdw(cdw_path, output_path, log_cb=print, step_cb=None):
             except Exception:
                 pass
 
-
-
-
         def notify_step(msg):
             doc3d_api5.RebuildDocument()
             set_iso_and_fit()
@@ -542,10 +634,7 @@ def build_3d_from_cdw(cdw_path, output_path, log_cb=print, step_cb=None):
 
         notify_step("Создан файл 3D-детали")
 
-        def create_solid(plane_const, geom_dict, flip_y=False, depth_range=None):
-            if not geom_dict['segments'] and not geom_dict['circles']:
-                return None
-
+        def build_sketch_on_plane(plane_const, geom_dict, flip_y=False, depth_range=None):
             target_plane = part5.GetDefaultEntity(plane_const)
             if depth_range is not None:
                 d_min, d_max = depth_range
@@ -579,24 +668,47 @@ def build_3d_from_cdw(cdw_path, output_path, log_cb=print, step_cb=None):
                 d2.ksLineSeg(p1[0], p1[1] * sy, p2[0], p2[1] * sy, 1)
             for cx, cy, r in geom_dict['circles']:
                 d2.ksCircle(cx, cy * sy, r, 1)
+            for arc in geom_dict.get('arcs', []):
+                if flip_y:
+                    d2.ksArcByAngle(arc['xc'], -arc['yc'], arc['r'], -arc['a1'], -arc['a2'], -arc['dir'], 1)
+                else:
+                    d2.ksArcByAngle(arc['xc'], arc['yc'], arc['r'], arc['a1'], arc['a2'], arc['dir'], 1)
             sketch_def.EndEdit()
             sketch.Update()
+            return sketch, ext_len, two_sides, dir_type
 
+        def create_solid(plane_const, geom_dict, flip_y=False):
+            if not geom_dict['segments'] and not geom_dict['circles'] and not geom_dict.get('arcs'):
+                return None
+            sketch, ext_len, two_sides, dir_type = build_sketch_on_plane(plane_const, geom_dict, flip_y=flip_y)
             extrusion = part5.NewEntity(kompas6_constants_3d.o3d_bossExtrusion)
             ext_def = extrusion.GetDefinition()
             ext_def.SetSketch(sketch)
             ext_def.directionType = dir_type
+            ext_def.SetSideParam(True, 0, ext_len, 0, False)
             if two_sides:
-                ext_def.SetSideParam(True, 0, ext_len, 0, False)
                 ext_def.SetSideParam(False, 0, ext_len, 0, False)
-            else:
-                ext_def.SetSideParam(True, 0, ext_len, 0, False)
             try:
                 iExt = win32com.client.CastTo(kompas_object.TransferInterface(extrusion, 2, 0), "IExtrusion1")
                 iExt.OperationResult = 1
             except Exception:
                 pass
             return extrusion if extrusion.Create() else None
+
+        def cut_hole(plane_const, geom_dict, flip_y=False, depth_range=None):
+            if not geom_dict['segments'] and not geom_dict['circles'] and not geom_dict.get('arcs'):
+                return False
+            sketch, ext_len, two_sides, dir_type = build_sketch_on_plane(
+                plane_const, geom_dict, flip_y=flip_y, depth_range=depth_range
+            )
+            cut_ext = part5.NewEntity(kompas6_constants_3d.o3d_cutExtrusion)
+            cut_def = cut_ext.GetDefinition()
+            cut_def.SetSketch(sketch)
+            cut_def.directionType = dir_type
+            cut_def.SetSideParam(True, 0, ext_len, 0, False)
+            if two_sides:
+                cut_def.SetSideParam(False, 0, ext_len, 0, False)
+            return bool(cut_ext.Create())
 
         def intersect_pair(b1, b2):
             bool_op = part5.NewEntity(kompas6_constants_3d.o3d_aggregate)
@@ -639,18 +751,7 @@ def build_3d_from_cdw(cdw_path, output_path, log_cb=print, step_cb=None):
         for k, (plane_const, flip_y) in planes.items():
             for idx_h, item in enumerate(cleaned_views[k]['hole_items'], 1):
                 log_cb(f"Вырезание отверстия #{idx_h} на виде {k}...")
-                hole_body = create_solid(plane_const, item, flip_y=flip_y, depth_range=item['depth_range'])
-                if hole_body:
-                    b_now = part5.BodyCollection()
-                    if b_now.GetCount() >= 2:
-                        cut_op = part5.NewEntity(kompas6_constants_3d.o3d_aggregate)
-                        cut_def = cut_op.GetDefinition()
-                        cut_def.BooleanType = 2
-                        coll = cut_def.BodyCollection()
-                        coll.Add(b_now.GetByIndex(0))
-                        for idx in range(1, b_now.GetCount()):
-                            coll.Add(b_now.GetByIndex(idx))
-                        cut_op.Create()
+                if cut_hole(plane_const, item, flip_y=flip_y, depth_range=item['depth_range']):
                     notify_step(f"Вырезано отверстие ({k})")
 
         out_abs = os.path.abspath(output_path)
@@ -662,5 +763,3 @@ def build_3d_from_cdw(cdw_path, output_path, log_cb=print, step_cb=None):
         return out_abs
     finally:
         pythoncom.CoUninitialize()
-
-
