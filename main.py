@@ -358,7 +358,6 @@ def capture_kompas_pixmap(my_hwnd=0):
         return None
 
     hwnd = main_hwnds[0]
-    # Проверяем с коротким таймаутом (80 мс), не занят ли GUI КОМПАСа созданием документа
     res_ping = wintypes.DWORD()
     if user32.SendMessageTimeoutW(hwnd, 0, 0, 0, 0x0002, 80, ctypes.byref(res_ping)) == 0:
         return None
@@ -404,11 +403,11 @@ def capture_kompas_pixmap(my_hwnd=0):
     img = QImage(buf.raw, w, h, w * 4, QImage.Format_ARGB32).copy()
 
     mid_y = h // 2
-    left_x = int(w * 0.17)
-    for x in range(int(w * 0.15), int(w * 0.45)):
+    left_x = int(w * 0.16)
+    for x in range(int(w * 0.14), int(w * 0.45)):
         c = img.pixelColor(x, mid_y)
         if 180 <= c.red() <= 228 and 180 <= c.green() <= 228 and 180 <= c.blue() <= 232:
-            left_x = x + 26
+            left_x = x + 4
             break
 
     mid_x = (left_x + w) // 2
@@ -646,10 +645,10 @@ class KompasConverterWindow(QMainWindow):
             self.v_head.setText("Предпросмотр исходного чертежа (.cdw)")
             self.hint_pip_lbl.setText("Колёсико — масштаб, ЛКМ — сдвиг, 2×клик — сброс")
         elif mode == "3D":
-            self.v_head.setText("Живая трансляция 3D-детали (миниатюра слева внизу — исходный чертёж)")
+            self.v_head.setText("Живая трансляция 3D-детали (миниатюра справа вверху — исходный чертёж)")
             self.hint_pip_lbl.setText("Нажмите на миниатюру в правом верхнем углу, чтобы развернуть 2D-чертёж")
         elif mode == "2D":
-            self.v_head.setText("Предпросмотр 2D-чертежа (миниатюра слева внизу — 3D-деталь)")
+            self.v_head.setText("Предпросмотр 2D-чертежа (миниатюра справа вверху — 3D-деталь)")
             self.hint_pip_lbl.setText("Колёсико — масштаб, ЛКМ — сдвиг | Клик по миниатюре — вернуть 3D")
         self._refresh_3d_pixmap()
 
