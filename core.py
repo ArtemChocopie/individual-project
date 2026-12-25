@@ -517,7 +517,6 @@ def open_or_find_cdw(application, cdw_path=None):
     return None
 
 
-def inspect_cdw(cdw_path=None):
     pythoncom.CoInitialize()
     try:
         (kompas_api5, kompas_api7, kompas6_constants,
@@ -762,4 +761,95 @@ def build_3d_from_cdw(cdw_path, output_path, log_cb=print, step_cb=None):
         log_cb(f"ГОТОВО! Деталь сохранена: {out_abs}")
         return out_abs
     finally:
+        pythoncom.CoUninitialize()
+def inspect_cdw(cdw_path=None, preview_dpi=500):
+    import tempfile
+    pythoncom.CoInitialize()
+    tmp_path = None
+    try:
+        (kompas_api5, kompas_api7, kompas6_constants,
+         kompas6_constants_3d, kompas_object, application) = init_kompas()
+
+        doc2d = open_or_find_cdw(application, cdw_path)
+        if not doc2d:
+            return {'ok': False, 'error': 'Чертёж .cdw не выбран и не открыт в КОМПАС-3D.', 'views': [], 'png_bytes': b""}
+
+        d5 = kompas_object.ActiveDocument2D()
+        raw_views, all_names = extract_views_from_doc(doc2d, kompas_api7, kompas_object, d5, kompas6_constants)
+        classified = classify_views_eskd(raw_views)
+
+        png_bytes = b""
+        try:
+            fd, tmp_path = tempfile.mkstemp(suffix=".png")
+            os.close(fd)
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+            r_param = d5.RasterFormatParam()
+            r_param.Init()
+            r_param.format = 4
+            r_param.colorBPP = 24
+            r_param.colorType = 3
+            r_param.extResolution = min(preview_dpi, 350) if max(classified['FRONT']['w'], classified['TOP']['h']) > 180 else preview_dpi
+            r_param.extResolution = preview_dpi
+            r_param.extScale = 1.0
+            r_param.onlyThinLine = False
+            r_param.multiPageOutput = False
+
+            ok_save = d5.SaveAsToRasterFormat(tmp_path, r_param)
+            if not ok_save or not os.path.exists(tmp_path):
+                tmp_bmp = tmp_path + ".bmp"
+                r_param.format = 1
+                if d5.SaveAsToRasterFormat(tmp_bmp, r_param) and os.path.exists(tmp_bmp):
+                    tmp_path = tmp_bmp
+
+            if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0:
+                with open(tmp_path, "rb") as f:
+                    png_bytes = f.read()
+        except Exception as ex:
+            print(f"[PREVIEW_ERR] {ex}")
+
+        views_info = []
+        if classified:
+            for role, label in [("FRONT", "Главный вид (FRONT)"), ("TOP", "Вид сверху (TOP)"), ("LEFT", "Вид слева (LEFT)")]:
+                v = classified[role]
+                views_info.append({
+                    'role': role, 'label': label, 'name': v['name'],
+                    'w': round(v['w'], 1), 'h': round(v['h'], 1),
+                    'lines_count': len(v['lines']) + len(v['circles']),
+                    'dashed_count': len(v['dashed'])
+                })
+        else:
+            for v in raw_views:
+                views_info.append({
+                    'role': 'UNKNOWN', 'label': 'Неопознанный вид', 'name': v['name'],
+                    'w': round(v['w'], 1), 'h': round(v['h'], 1),
+                    'lines_count': len(v['lines']) + len(v['circles']),
+                    'dashed_count': len(v['dashed'])
+                })
+
+        ok = (classified is not None and len(raw_views) == 3)
+        err = None
+        if len(raw_views) < 3:
+            err = f"Найдено видов с геометрией: {len(raw_views)} (нужно ровно 3)."
+        elif len(raw_views) > 3:
+            err = f"Найдено лишних видов: {len(raw_views)} (нужно ровно 3 проекции без выносных/изометрии)."
+
+        return {
+            'ok': ok,
+            'error': err,
+            'doc_path': str(doc2d.PathName),
+            'raw_count': len(raw_views),
+            'all_names': all_names,
+            'views': views_info,
+            'png_bytes': png_bytes,
+        }
+    except Exception as e:
+        return {'ok': False, 'error': str(e), 'views': [], 'png_bytes': b""}
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
         pythoncom.CoUninitialize()

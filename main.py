@@ -2,8 +2,8 @@ import os
 import sys
 import ctypes
 from ctypes import wintypes
-from PySide6.QtCore import Qt, QThread, Signal, QTimer
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QPointF
+from PySide6.QtGui import QImage, QPixmap, QPainter, QColor, QIcon
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QLineEdit, QFileDialog, QTextEdit, QFrame, QSplitter, QComboBox
@@ -85,7 +85,250 @@ QTextEdit#LogBox {
     font-size: 8.5pt;
     color: #333333;
 }
+QFrame#PipFrame {
+    background-color: #FFFFFF;
+    border: 1px solid #B0B7C3;
+    border-radius: 4px;
+}
+QFrame#PipFrame:hover {
+    border: 1px solid #7A869A;
+}
+
 """
+
+class SheetPreviewWidget(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.pixmap = None
+        self.zoom = 1.0
+        self.pan = QPointF(0, 0)
+        self._drag_start = None
+        self._cached_size = None
+        self._cached_pix = None
+        self.interactive = True
+        self.setMouseTracking(True)
+
+    def set_pixmap(self, pixmap):
+        self.pixmap = pixmap
+        self.zoom = 1.0
+        self.pan = QPointF(0, 0)
+        self._cached_size = None
+        self._cached_pix = None
+        self.update()
+
+    def _fit_scale(self):
+        if not self.pixmap or self.pixmap.isNull():
+            return 1.0
+        margin = 16.0 if self.interactive else 6.0
+        avail_w = max(self.width() - margin * 2, 20.0)
+        avail_h = max(self.height() - margin * 2, 20.0)
+        return min(avail_w / self.pixmap.width(), avail_h / self.pixmap.height())
+
+    def wheelEvent(self, event):
+        if not self.interactive or not self.pixmap or self.pixmap.isNull():
+            event.ignore()
+            return
+        old_zoom = self.zoom
+        factor = 1.18 if event.angleDelta().y() > 0 else 1 / 1.18
+        new_zoom = max(0.75, min(10.0, old_zoom * factor))
+        if abs(new_zoom - old_zoom) < 1e-6:
+            return
+
+        cursor_pos = event.position()
+        center = QPointF(self.width() * 0.5, self.height() * 0.5)
+        rel = cursor_pos - center - self.pan
+        self.pan -= rel * (new_zoom / old_zoom - 1.0)
+        self.zoom = new_zoom
+        self.update()
+
+    def mousePressEvent(self, event):
+        if not self.interactive:
+            event.ignore()
+            return
+        if event.button() == Qt.LeftButton and self.pixmap and not self.pixmap.isNull():
+            self._drag_start = event.position()
+            self.setCursor(Qt.ClosedHandCursor)
+
+    def mouseMoveEvent(self, event):
+        if not self.interactive:
+            event.ignore()
+            return
+        if self._drag_start is not None:
+            self.pan += event.position() - self._drag_start
+            self._drag_start = event.position()
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if not self.interactive:
+            event.ignore()
+            return
+        if event.button() == Qt.LeftButton:
+            self._drag_start = None
+            self.setCursor(Qt.ArrowCursor)
+
+    def mouseDoubleClickEvent(self, event):
+        if not self.interactive:
+            event.ignore()
+            return
+        self.zoom = 1.0
+        self.pan = QPointF(0, 0)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        painter.fillRect(self.rect(), QColor(232, 236, 241))
+
+        if not self.pixmap or self.pixmap.isNull():
+            painter.setPen(QColor(100, 110, 122))
+            txt = "Выберите чертёж .cdw для предпросмотра" if self.interactive else "2D-чертёж"
+            painter.drawText(self.rect(), Qt.AlignCenter, txt)
+            return
+
+        pw, ph = self.pixmap.width(), self.pixmap.height()
+        z = self.zoom if self.interactive else 1.0
+        p = self.pan if self.interactive else QPointF(0, 0)
+        scale = self._fit_scale() * z
+        draw_w = max(1, int(round(pw * scale)))
+        draw_h = max(1, int(round(ph * scale)))
+
+        x = int(round((self.width() - draw_w) * 0.5 + p.x()))
+        y = int(round((self.height() - draw_h) * 0.5 + p.y()))
+
+        if self.interactive:
+            painter.fillRect(x + 4, y + 4, draw_w, draw_h, QColor(198, 204, 214))
+
+        if scale < 0.9:
+            target_size = (draw_w, draw_h)
+            if self._cached_size != target_size or self._cached_pix is None:
+                self._cached_pix = self.pixmap.scaled(
+                    draw_w, draw_h, Qt.KeepAspectRatio, Qt.SmoothTransformation
+                )
+                self._cached_size = target_size
+            painter.drawPixmap(x, y, self._cached_pix)
+        else:
+            painter.drawPixmap(x, y, draw_w, draw_h, self.pixmap)
+class PipOverlayFrame(QFrame):
+    clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("PipFrame")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Нажмите, чтобы поменять местами чертёж и 3D-модель")
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(2, 2, 2, 2)
+        lay.setSpacing(0)
+
+        self.content_holder = QVBoxLayout()
+        self.content_holder.setContentsMargins(0, 0, 0, 0)
+        lay.addLayout(self.content_holder, 1)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+class PipViewport(QWidget):
+    mode_changed = Signal(str)
+
+    def __init__(self, drawing_widget, view3d_widget, parent=None):
+        super().__init__(parent)
+        self.drawing_widget = drawing_widget
+        self.view3d_widget = view3d_widget
+        self.pip_enabled = False
+        self.main_mode = "2D"
+
+        self.main_layout = QVBoxLayout(self)
+        self.main_layout.setContentsMargins(0, 0, 0, 0)
+        self.main_layout.setSpacing(0)
+
+        self.pip_box = PipOverlayFrame(self)
+        self.pip_box.clicked.connect(self.swap_views)
+        self.pip_box.hide()
+
+        self._apply_layout()
+
+    def set_build_active(self, active):
+        self.pip_enabled = active
+        self.main_mode = "3D" if active else "2D"
+        self._apply_layout()
+
+    def swap_views(self):
+        if not self.pip_enabled:
+            return
+        self.main_mode = "2D" if self.main_mode == "3D" else "3D"
+        self._apply_layout()
+
+    def _apply_layout(self):
+        while self.main_layout.count():
+            self.main_layout.takeAt(0)
+        while self.pip_box.content_holder.count():
+            self.pip_box.content_holder.takeAt(0)
+
+        if not self.pip_enabled:
+            self.pip_box.hide()
+            self.drawing_widget.interactive = True
+            self.main_layout.addWidget(self.drawing_widget)
+            self.view3d_widget.hide()
+            self.drawing_widget.show()
+            self.mode_changed.emit("2D_ONLY")
+            return
+
+        if self.main_mode == "3D":
+            self.drawing_widget.interactive = False
+            self.main_layout.addWidget(self.view3d_widget)
+            self.pip_box.content_holder.addWidget(self.drawing_widget)
+        else:
+            self.drawing_widget.interactive = True
+            self.main_layout.addWidget(self.drawing_widget)
+            self.pip_box.content_holder.addWidget(self.view3d_widget)
+
+        self.drawing_widget.show()
+        self.view3d_widget.show()
+        self.pip_box.show()
+        self.pip_box.raise_()
+        self._reposition_pip()
+        self.mode_changed.emit(self.main_mode)
+
+    def _reposition_pip(self):
+        if not self.pip_box.isVisible():
+            return
+
+        # Вычисляем пропорции содержимого миниатюры (чертежа или 3D-окна)
+        aspect = 1.35
+        if self.main_mode == "3D":
+            pix = self.drawing_widget.pixmap
+            if pix and not pix.isNull() and pix.height() > 0:
+                aspect = pix.width() / float(pix.height())
+            else:
+                aspect = 0.72
+        else:
+            pm = self.view3d_widget.pixmap()
+            if pm and not pm.isNull() and pm.height() > 0:
+                aspect = pm.width() / float(pm.height())
+
+        # Ограничиваем максимальную сторону миниатюры и подгоняем под пропорции листа
+        max_side = max(165, min(230, int(min(self.width(), self.height()) * 0.34)))
+        if aspect >= 1.0:
+            pw = max_side
+            ph = max(95, int(round(max_side / aspect)))
+        else:
+            ph = max_side
+            pw = max(95, int(round(max_side * aspect)))
+
+        margin = 12
+        # Правый верхний угол
+        self.pip_box.setGeometry(self.width() - pw - margin, margin, pw, ph)
+        self.pip_box.raise_()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._reposition_pip()
 
 def capture_kompas_pixmap(my_hwnd=0):
     user32 = ctypes.windll.user32
@@ -115,6 +358,11 @@ def capture_kompas_pixmap(my_hwnd=0):
         return None
 
     hwnd = main_hwnds[0]
+    # Проверяем с коротким таймаутом (80 мс), не занят ли GUI КОМПАСа созданием документа
+    res_ping = wintypes.DWORD()
+    if user32.SendMessageTimeoutW(hwnd, 0, 0, 0, 0x0002, 80, ctypes.byref(res_ping)) == 0:
+        return None
+
     rect = wintypes.RECT()
     if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
         return None
@@ -183,18 +431,16 @@ def capture_kompas_pixmap(my_hwnd=0):
     ch = max(120, bot_y - top_y)
     return QPixmap.fromImage(img.copy(left_x, top_y, cw, ch))
 
-
-
 class InspectWorker(QThread):
-    finished_signal = Signal(dict)
+    finished_signal = Signal(dict, bytes)
 
     def __init__(self, cdw_path):
         super().__init__()
         self.cdw_path = cdw_path
 
     def run(self):
-        res = core.inspect_cdw(self.cdw_path)
-        self.finished_signal.emit(res)
+        res = core.inspect_cdw(self.cdw_path, preview_dpi=500)
+        self.finished_signal.emit(res, res.get('png_bytes', b""))
 
 class BuildWorker(QThread):
     log_signal = Signal(str)
@@ -217,7 +463,6 @@ class BuildWorker(QThread):
             self.done_signal.emit(True, saved)
         except Exception as e:
             self.done_signal.emit(False, str(e))
-
 class KompasConverterWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -226,11 +471,10 @@ class KompasConverterWindow(QMainWindow):
         for ico_name in ("app_icon.ico", "icon.ico"):
             icon_path = os.path.join(base_dir, ico_name)
             if os.path.exists(icon_path):
-                from PySide6.QtGui import QIcon
                 self.setWindowIcon(QIcon(icon_path))
                 break
 
-        self.resize(1120, 680)
+        self.resize(1180, 700)
         self.setStyleSheet(KOMPAS_QSS)
         self.last_output = None
         self.last_pixmap = None
@@ -365,30 +609,49 @@ class KompasConverterWindow(QMainWindow):
         right_lay.setContentsMargins(0, 0, 0, 0)
         right_lay.setSpacing(0)
 
-        v_head = QLabel("Трансляция рабочего окна КОМПАС-3D и предпросмотр детали")
-        v_head.setObjectName("PanelHeader")
-        right_lay.addWidget(v_head)
+        self.v_head = QLabel("Предпросмотр исходного чертежа (.cdw)")
+        self.v_head.setObjectName("PanelHeader")
+        right_lay.addWidget(self.v_head)
 
-        self.preview_lbl = QLabel("Здесь появится живая трансляция построения 3D-детали")
+        self.sheet_preview = SheetPreviewWidget()
+        self.preview_lbl = QLabel("⏳ Инициализация 3D-сцены в КОМПАС-3D...")
         self.preview_lbl.setAlignment(Qt.AlignCenter)
-        self.preview_lbl.setStyleSheet("background-color: #E3E7EC; color: #555E68; font-size: 10pt;")
-        right_lay.addWidget(self.preview_lbl, 1)
+        self.preview_lbl.setStyleSheet("background-color: #E3E7EC; color: #555E68; font-size: 9.5pt;")
+
+        self.pip_viewport = PipViewport(self.sheet_preview, self.preview_lbl)
+        self.pip_viewport.mode_changed.connect(self._on_viewport_mode_changed)
+        right_lay.addWidget(self.pip_viewport, 1)
 
         bottom_bar = QHBoxLayout()
         bottom_bar.setContentsMargins(10, 6, 10, 6)
+        self.hint_pip_lbl = QLabel("Колёсико — масштаб, ЛКМ — сдвиг, 2×клик — сброс")
+        self.hint_pip_lbl.setStyleSheet("color: #666666; font-size: 8.5pt;")
+        bottom_bar.addWidget(self.hint_pip_lbl)
+        bottom_bar.addStretch()
+
         self.btn_open_folder = QPushButton("Открыть папку с моделью")
         self.btn_open_folder.setEnabled(False)
         self.btn_open_folder.clicked.connect(self.open_output_folder)
-        bottom_bar.addStretch()
         bottom_bar.addWidget(self.btn_open_folder)
         right_lay.addLayout(bottom_bar)
 
         splitter.addWidget(right_card)
-        splitter.setSizes([430, 690])
+        splitter.setSizes([420, 760])
 
         self.stream_timer = QTimer(self)
         self.stream_timer.timeout.connect(self.update_live_preview)
 
+    def _on_viewport_mode_changed(self, mode):
+        if mode == "2D_ONLY":
+            self.v_head.setText("Предпросмотр исходного чертежа (.cdw)")
+            self.hint_pip_lbl.setText("Колёсико — масштаб, ЛКМ — сдвиг, 2×клик — сброс")
+        elif mode == "3D":
+            self.v_head.setText("Живая трансляция 3D-детали (миниатюра слева внизу — исходный чертёж)")
+            self.hint_pip_lbl.setText("Нажмите на миниатюру в правом верхнем углу, чтобы развернуть 2D-чертёж")
+        elif mode == "2D":
+            self.v_head.setText("Предпросмотр 2D-чертежа (миниатюра слева внизу — 3D-деталь)")
+            self.hint_pip_lbl.setText("Колёсико — масштаб, ЛКМ — сдвиг | Клик по миниатюре — вернуть 3D")
+        self._refresh_3d_pixmap()
 
     def log(self, text):
         self.log_edit.append(text)
@@ -411,13 +674,21 @@ class KompasConverterWindow(QMainWindow):
             self.out_edit.setText(os.path.abspath(path))
 
     def run_inspection(self, cdw_path):
-        self.diag_box.setText("⏳ Проверка чертежа в КОМПАС-3D...")
+        self.pip_viewport.set_build_active(False)
+        self.sheet_preview.set_pixmap(None)
+        self.diag_box.setText("⏳ Проверка чертежа и подготовка предпросмотра...")
         self.status_badge.setText("Проверка видов...")
         self.inspect_worker = InspectWorker(cdw_path)
         self.inspect_worker.finished_signal.connect(self.on_inspect_done)
         self.inspect_worker.start()
 
-    def on_inspect_done(self, res):
+    def on_inspect_done(self, res, png_bytes):
+        if png_bytes:
+            pix = QPixmap()
+            if pix.loadFromData(png_bytes):
+                self.sheet_preview.set_pixmap(pix)
+                self.pip_viewport._reposition_pip()
+
         if res.get('doc_path') and not self.cdw_edit.text():
             self.cdw_edit.setText(res['doc_path'])
             base = os.path.splitext(res['doc_path'])[0]
@@ -448,8 +719,11 @@ class KompasConverterWindow(QMainWindow):
         out_path = self.out_edit.text().strip() or os.path.abspath("output.m3d")
         self.log_edit.clear()
         self.last_pixmap = None
+
         self.preview_lbl.setPixmap(QPixmap())
         self.preview_lbl.setText("⏳ Инициализация 3D-сцены в КОМПАС-3D...")
+        self.pip_viewport.set_build_active(True)
+
         self.btn_build.setEnabled(False)
         self.btn_open_folder.setEnabled(False)
         self.status_badge.setText("⚙ Построение 3D-модели...")
@@ -477,18 +751,23 @@ class KompasConverterWindow(QMainWindow):
                 self.stream_timer.start(interval)
             self.update_live_preview()
 
+    def _refresh_3d_pixmap(self):
+        if self.last_pixmap and not self.last_pixmap.isNull() and self.preview_lbl.isVisible():
+            target_sz = self.preview_lbl.size()
+            if target_sz.width() > 10 and target_sz.height() > 10:
+                scaled = self.last_pixmap.scaled(target_sz, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                self.preview_lbl.setPixmap(scaled)
+                self.pip_viewport._reposition_pip()
+
     def update_live_preview(self):
         pm = capture_kompas_pixmap(int(self.winId()))
         if pm and not pm.isNull():
             self.last_pixmap = pm
-            scaled = pm.scaled(self.preview_lbl.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            self.preview_lbl.setPixmap(scaled)
+            self._refresh_3d_pixmap()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.last_pixmap and not self.last_pixmap.isNull():
-            scaled = self.last_pixmap.scaled(self.preview_lbl.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            self.preview_lbl.setPixmap(scaled)
+        self._refresh_3d_pixmap()
 
     def on_build_done(self, success, info):
         self.stream_timer.stop()
@@ -515,4 +794,3 @@ if __name__ == "__main__":
     win = KompasConverterWindow()
     win.show()
     sys.exit(app.exec())
-
